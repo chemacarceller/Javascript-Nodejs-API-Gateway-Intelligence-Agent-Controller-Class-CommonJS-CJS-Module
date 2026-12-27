@@ -1,4 +1,4 @@
-# Javascript-Modejs-API-Gateway-Intelligence-Agent-Controller-Class
+# Javascript-Nodejs-API-Gateway-Intelligence-Agent-Controller-Class
 
 # Technical Documentation: `ApiIAgentController` (English)
 
