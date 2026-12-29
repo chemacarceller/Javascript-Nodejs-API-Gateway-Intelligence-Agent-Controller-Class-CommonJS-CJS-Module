@@ -1,1064 +1,888 @@
 # Javascript-Nodejs-API-Gateway-Intelligence-Agent-Controller-Class
 
-# Technical Documentation: `ApiIAgentController` (English)
+# Application Server — AI Agent Gateway API Documentation
 
-## 1. Overview
-`ApiIAgentController` is a Node.js controller designed to act as an intermediate layer (*API Gateway / Proxy Controller*) between HTTP clients (such as web applications or frontends via AJAX) and a private Artificial Intelligence agent microservice (`PRIVATE_AGENT_URL`).
-
-Its primary responsibilities include:
-* Routing and forwarding requests for session initialization, custom AI model creation/tuning, and message inference.
-* Managing the session lifecycle using an asynchronous, in-memory deferred closure mechanism with a configurable grace period.
-* Standardizing error extraction, parsing, and propagation from the downstream AI agent microservice.
+A server-side **Backend-for-Frontend (BFF) / API Gateway** built on Node.js and Express. It acts as a secure proxy layer between client/browser applications and the internal **Intelligence Agent Microservice**, hiding internal infrastructure details (`HOST_IAGENT`, `PORT_IAGENT`), normalizing responses, and managing a **10-second grace period** (`GRACE_PERIOD_MS`) for session closures (supporting browser refreshes and accidental tab closes via `closure-cancel`).
 
 ---
 
-## 2. Configuration & Environment Variables
+## Table of Contents
 
-The module reads network configuration from process environment variables (`process.env`), providing fallback defaults for local development:
-
-| Environment Variable | Default Value | Description |
-| :--- | :--- | :--- |
-| `HOST_IAGENT` | `'127.0.0.1'` | IP address or hostname where the AI agent service is hosted. |
-| `PORT_IAGENT` | `'4500'` | TCP port on which the AI agent service is listening. |
-
-### Module-Level Constants
-* **`PRIVATE_AGENT_URL`**: Dynamically constructed base URL (`http://${HOST_IAGENT}:${PORT_IAGENT}/api`).
-* **`pendingClosures`**: An in-memory `Map<string, NodeJS.Timeout>` instance mapping each `sessionId` to its active closure timer handle.
-* **`GRACE_PERIOD_MS`**: Delay in milliseconds before executing permanent session termination (`10000` ms = 10 seconds).
+- [Architecture & Key Features](#architecture--key-features)
+  - [Proxy Architecture & Sequence Diagrams](#proxy-architecture--sequence-diagrams)
+  - [Grace Period & Closure Cancellation Mechanism](#grace-period--closure-cancellation-mechanism)
+- [Environment Configuration](#environment-configuration)
+- [Gateway API Endpoints Reference](#gateway-api-endpoints-reference)
+  - [1. Initialize Agent Session (`POST /init-agent`)](#1-initialize-agent-session)
+  - [2. Send Message (`POST /send-message`)](#2-send-message)
+  - [3. Create Custom Model (`POST /create-custom-model`)](#3-create-custom-model)
+  - [4. Fix / Update Model System (`POST /fix-model-system`)](#4-fix--update-model-system)
+  - [5. Consult Expired Session (`POST /expired-session-consult`)](#5-consult-expired-session)
+  - [6. Notify Session Closure with Grace Period (`POST /closure-notify`)](#6-notify-session-closure-with-grace-period)
+  - [7. Cancel Pending Session Closure (`POST /closure-cancel`)](#7-cancel-pending-session-closure)
+  - [8. Export Conversation History (`POST /export-history`)](#8-export-conversation-history)
+- [Error Handling & Upstream Propagation](#error-handling--upstream-propagation)
 
 ---
 
-## 3. Architecture & Sequence Diagrams (Mermaid)
+## Architecture & Key Features
 
-### 3.1. Synchronous Initialization & Inference Flow
-Illustrates the standard request-response lifecycle between the browser, the controller, and the AI microservice.
+### Proxy Architecture & Sequence Diagrams
+
+1. **Network Isolation:** Client applications communicate exclusively with the Application Server (`ApiIAgentController`), which forwards requests internally to `http://${HOST_IAGENT}:${PORT_IAGENT}/api`.
+2. **Response Sanitization:** Stripping internal fields (such as raw `history` arrays on `/send-message`), the gateway returns lightweight, client-ready payloads containing only the required fields (`answer`, `sessionId`, `status`, etc.).
+3. **Resilient Grace-Period Closure:** Designed specifically for web frontends using `navigator.sendBeacon()` or `unload`/`pagehide` events. When a user reloads a page, `/closure-notify` schedules deletion after `10,000 ms`, allowing the reloaded page to rescue the session via `/closure-cancel`.
+
+#### 1. Standard Request Forwarding Flow
 
 ```mermaid
 sequenceDiagram
     autonumber
-    actor Client as Browser / Client
-    participant Ctrl as ApiIAgentController
-    participant Agent as AI Microservice (PRIVATE_AGENT_URL)
+    actor Browser as Client App / Browser
+    participant Gateway as App Server (ApiIAgentController)
+    participant Agent as Private Intelligence Agent (:4500/api)
 
-    Client->>Ctrl: POST /init-agent { mode, appName }
-    Ctrl->>Agent: POST /api/init-agent
-    alt Success Response (200 OK)
-        Agent-->>Ctrl: 200 OK { sessionId }
-        Ctrl-->>Client: 200 OK { success: true, sessionId, status: 200 }
-    else Downstream or Network Error (4xx / 5xx / ECONNREFUSED)
-        Agent-->>Ctrl: 500 Error { error, details }
-        Ctrl->>Ctrl: #isJsonValid(realDetail)
-        Ctrl-->>Client: 500 Internal Server Error { success: false, error, details }
+    Browser->>Gateway: POST /init-agent { mode?, appName? }
+    Note over Gateway: Defaults: mode="NormalDB", appName="NotDefinedApp"
+    Gateway->>Agent: POST /api/init-agent
+    Agent-->>Gateway: 200 OK { success, sessionId, message }
+    Gateway-->>Browser: 200 OK { success, message, sessionId, status: 200 }
+
+    Browser->>Gateway: POST /send-message { sessionId, message, type, ... }
+    Gateway->>Agent: POST /api/send-message
+    Agent-->>Gateway: 200 OK { success, answer, history }
+    Note over Gateway: Strips full history to minimize payload size
+    Gateway-->>Browser: 200 OK { success, message, answer, status: 200 }
+```
+
+#### 2. Grace Period Closure & Page Reload Recovery Flow
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Browser as Client App / Browser
+    participant Gateway as App Server (ApiIAgentController)
+    participant Map as pendingClosures (Map)
+    participant Agent as Private Intelligence Agent (:4500/api)
+
+    Browser->>Gateway: POST /closure-notify { activeSessionIds: ["sess-1"] }
+    Gateway->>Map: Schedule setTimeout(10,000 ms) for "sess-1"
+    Gateway-->>Browser: 204 No Content (Immediate response)
+
+    alt User Reloaded Page Within 10 Seconds
+        Browser->>Gateway: POST /closure-cancel { activeSessionIds: ["sess-1"] }
+        Gateway->>Map: clearTimeout("sess-1") & delete from Map
+        Gateway-->>Browser: 200 OK { cancelledIds: ["sess-1"] }
+        Note over Agent: Session remains active and untouched!
+    else 10 Seconds Elapse Without Cancellation
+        Map->>Gateway: Grace period timer fires
+        Gateway->>Agent: POST /api/closure-notify { activeSessionIds: ["sess-1"] }
+        Agent-->>Gateway: 204 No Content
+        Gateway->>Map: Delete "sess-1" from pendingClosures
     end
-
-    Client->>Ctrl: POST /send-message { sessionId, message, model }
-    Ctrl->>Agent: POST /api/send-message
-    Agent-->>Ctrl: 200 OK { answer }
-    Ctrl-->>Client: 200 OK { success: true, answer, status: 200 }
 ```
 
-### 3.2. Asynchronous Flow: Permanent Closure After Grace Period (10s)
-When a user closes a browser tab, the server responds immediately with `204 No Content` and schedules deferred session cleanup.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Browser (beforeunload / sendBeacon)
-    participant Ctrl as ApiIAgentController
-    participant Map as pendingClosures (Map)
-    participant Agent as AI Microservice (PRIVATE_AGENT_URL)
-
-    Client->>Ctrl: POST /closure-notify { activeSessionIds: ["sess-1"] }
-    Ctrl->>Map: has("sess-1") -> false
-    Ctrl->>Map: set("sess-1", timeoutId [10000ms])
-    Ctrl-->>Client: 204 No Content (Immediate response)
-
-    Note over Ctrl,Map: 10 seconds elapse without cancellation...
-
-    Map-->>Ctrl: Executes setTimeout callback ("sess-1")
-    Ctrl->>Agent: POST /api/closure-notify { activeSessionIds: ["sess-1"] }
-    Agent-->>Ctrl: 204 No Content
-    Ctrl->>Map: delete("sess-1") (finally block)
-```
-
-### 3.3. Asynchronous Flow: Cancellation on Page Reload (< 10s)
-If the user reloads the page within the 10-second window, the client aborts the pending termination, preserving the active session state intact.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Browser (Page Reload)
-    participant Ctrl as ApiIAgentController
-    participant Map as pendingClosures (Map)
-    participant Agent as AI Microservice (PRIVATE_AGENT_URL)
-
-    Client->>Ctrl: POST /closure-notify { activeSessionIds: ["sess-1"] }
-    Ctrl->>Map: set("sess-1", timeoutId [10000ms])
-    Ctrl-->>Client: 204 No Content
-
-    Note over Client,Ctrl: User reloads the page after 2 seconds (t = 2000ms)
-
-    Client->>Ctrl: POST /closure-cancel { activeSessionIds: ["sess-1"] }
-    Ctrl->>Map: has("sess-1") -> true
-    Ctrl->>Ctrl: clearTimeout(timeoutId)
-    Ctrl->>Map: delete("sess-1")
-    Ctrl-->>Client: 200 OK { cancelledIds: ["sess-1"] }
-
-    Note over Ctrl,Agent: No closure request is ever sent to the AI microservice
-```
+### Grace Period & Closure Cancellation Mechanism
+- **Grace Period Duration:** Hardcoded to `10000` ms (`10` seconds) via `GRACE_PERIOD_MS`.
+- **Timer Resetting:** Calling `/closure-notify` multiple times for the same `sessionId` resets its `10`-second countdown rather than creating duplicate timers.
+- **Immediate Acknowledgement:** `/closure-notify` immediately returns `204 No Content` to the browser so page navigation or tab closure is never blocked.
 
 ---
 
-## 4. Public Methods Reference
+## Environment Configuration
 
-All public methods follow the standard Express/Node.js route handler signature: `async methodName(req, res)`.
-
-### 4.1. `initAgent(req, res)`
-Initializes a new session in the Artificial Intelligence agent service.
-
-* **Downstream Endpoint:** `POST ${PRIVATE_AGENT_URL}/init-agent`
-* **Request Body (`req.body`):**
-  * `mode` *(string, optional)*: Operating mode of the agent. Defaults to `'NormalDB'`.
-  * `appName` *(string, optional)*: Identifier name of the client application. Defaults to `'NotDefinedApp'`.
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Intelligence Agent sucessfully initialized",
-    "sessionId": "abc-123-xyz",
-    "status": 200
-  }
-  ```
-* **Error Response (`500 Internal Server Error`):**
-  ```json
-  {
-    "success": false,
-    "error": "Error in the Agent API Controller Module Failed to intialize the agent",
-    "details": "..."
-  }
-  ```
-
----
-
-### 4.2. `createCustomModel(req, res)`
-Creates a custom model in the AI engine bound to an existing session.
-
-* **Downstream Endpoint:** `POST ${PRIVATE_AGENT_URL}/create-custom-model`
-* **Request Body (`req.body`):**
-  * `sessionId` *(string)*: Unique identifier of the active session.
-  * `modelName` *(string)*: Name assigned to the newly created custom model.
-  * `from` *(string)*: Base model used as foundation (e.g., `llama3`, `mistral`).
-  * `system` *(string)*: System instructions (*System Prompt*) defining the model's persona and rules.
-  * `parameters` *(object)*: Model hyperparameters (e.g., `temperature`, `top_p`, `num_ctx`).
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Model created successfully",
-    "status": 200
-  }
-  ```
-
----
-
-### 4.3. `fixModelSystem(req, res)`
-Updates or patches the system instructions and parameters of a model within an active session.
-
-* **Downstream Endpoint:** `POST ${PRIVATE_AGENT_URL}/fix-model-system`
-* **Request Body (`req.body`):**
-  * `sessionId` *(string)*: Unique identifier of the active session.
-  * `system` *(string)*: Updated *System Prompt* to apply.
-  * `parameters` *(object)*: Updated model configuration parameters.
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Model fixed successfully",
-    "status": 200
-  }
-  ```
-
----
-
-### 4.4. `sendMessage(req, res)`
-Sends a user prompt/message to the AI agent and returns the generated response.
-
-* **Downstream Endpoint:** `POST ${PRIVATE_AGENT_URL}/send-message`
-* **Request Body (`req.body`):**
-  * `sessionId` *(string)*: Session identifier.
-  * `message` *(string)*: User message content.
-  * `type` *(string)*: Query type or processing pipeline identifier.
-  * `promptWrapper` *(string | object)*: Formatting wrapper or template applied to the prompt.
-  * `model` *(string)*: Specific model name to use for inference.
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Message sent successfully",
-    "answer": "Generated response from the agent...",
-    "status": 200
-  }
-  ```
-
----
-
-### 4.5. `expiredSessionConsult(req, res)`
-Queries the expiration status of a specific session on the AI agent service.
-
-* **Downstream Endpoint:** `POST ${PRIVATE_AGENT_URL}/expired-session-consult`
-* **Request Body (`req.body`):**
-  * `sessionId` *(string)*: Session identifier to check.
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "msg": "Session status message",
-    "status": "active | expired"
-  }
-  ```
-
----
-
-### 4.6. `closureNotify(req, res)`
-Schedules the deferred closure of a list of sessions after the grace period (`10000` ms) elapses. If a timer already exists for a given `sessionId`, it resets the countdown.
-
-* **Downstream Endpoint (after timeout):** `POST ${PRIVATE_AGENT_URL}/closure-notify`
-* **Request Body (`req.body`):**
-  * `activeSessionIds` *(Array<string>)*: List of session IDs scheduled for termination.
-* **Immediate Client Response:** HTTP `204 No Content` (empty body).
-* **Asynchronous Behavior:**
-  * Dispatches an individual `fetch` request per `sessionId` with payload `{ activeSessionIds: [sessionId] }`.
-  * Safely handles empty `204` responses from the downstream server without throwing JSON parsing errors (`response.status !== 204 ? await response.json().catch(() => ({})) : {}`).
-  * Cleans up the in-memory reference via `pendingClosures.delete(sessionId)` inside a `finally` block.
-
----
-
-### 4.7. `closureCancel(req, res)`
-Cancels pending closure timers for the specified sessions, preventing permanent deletion.
-
-* **Downstream Endpoint:** None (100% local in-memory operation).
-* **Request Body (`req.body`):**
-  * `activeSessionIds` *(Array<string>)*: List of session IDs whose pending termination should be aborted.
-* **Success Response (`200 OK`):**
-  ```json
-  {
-    "cancelledIds": ["session-1", "session-2"]
-  }
-  ```
-
----
-
-## 5. Private Methods
-
-### 5.1. `#isJsonValid(str)`
-Private helper method (ES2022 Private Class Field) that safely checks whether a given string represents a valid JSON object.
-
-* **Parameters:** `str` *(any)* — Value to evaluate.
-* **Returns:** `boolean` — Returns `true` only if `str` is of type `string`, parses cleanly via `JSON.parse()`, and evaluates to a non-null object (`typeof result === 'object' && result !== null`).
-
----
-
-## 6. Error Handling Strategy
-
-All network-facing methods (`initAgent`, `createCustomModel`, `fixModelSystem`, `sendMessage`, `expiredSessionConsult`, `closureNotify`) implement a standardized error extraction pipeline:
-
-1. **Downstream HTTP Failure Detection:** When `!response.ok`, the parsed JSON error body is serialized (`JSON.stringify(data)`) and thrown as an `Error`.
-2. **Root Cause Extraction:** Inside the `catch (error)` block, `error.cause ? error.cause.message : error.message` is evaluated to capture both low-level network errors (e.g., `ECONNREFUSED` from Node's Undici `fetch`) and serialized application errors.
-3. **Structured JSON Unwrapping:** Using `this.#isJsonValid(realDetail)`, if the error message originates from a structured JSON response sent by the AI microservice, `parsedJson.error` and `parsedJson.details` are extracted and forwarded to the client in an HTTP `500` response.
-
----
-
-## 7. Unit Tests (Node.js Native Test Runner)
-
-Below is a comprehensive unit test suite built with Node's native `node:test` and `node:assert` modules (zero external dependencies, compatible with Node.js 18+), leveraging `mock.timers` to deterministically test the 10-second Grace Period without real delays.
-
-Save this file as `ApiIAgentController.test.js` and run it via `node --test ApiIAgentController.test.js`:
-
-```javascript
-const { describe, it, beforeEach, afterEach, mock } = require('node:test');
-const assert = require('node:assert/strict');
-const ApiIAgentController = require('./ApiIAgentController');
-
-// Helper to mock Express req and res objects
-function createMockHttp(body = {}) {
-    const req = { body };
-    const res = {
-        statusCode: null,
-        body: null,
-        status(code) {
-            this.statusCode = code;
-            return this;
-        },
-        json(payload) {
-            this.body = payload;
-            return this;
-        },
-        sendStatus(code) {
-            this.statusCode = code;
-            return this;
-        }
-    };
-    return { req, res };
-}
-
-describe('ApiIAgentController - Unit Test Suite', () => {
-    let controller;
-    let fetchMock;
-
-    beforeEach(() => {
-        controller = new ApiIAgentController();
-        // Mock global fetch
-        fetchMock = mock.method(global, 'fetch');
-    });
-
-    afterEach(() => {
-        mock.restoreAll();
-    });
-
-    describe('initAgent()', () => {
-        it('should initialize the agent with default values and return 200', async () => {
-            fetchMock.mock.mockImplementationOnce(async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({ sessionId: 'sess-999' })
-            }));
-
-            const { req, res } = createMockHttp({});
-            await controller.initAgent(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.deepEqual(res.body, {
-                success: true,
-                message: 'Intelligence Agent sucessfully initialized',
-                sessionId: 'sess-999',
-                status: 200
-            });
-
-            // Verify default payload sent to microservice
-            const [url, options] = fetchMock.mock.calls[0].arguments;
-            assert.match(url, /\/api\/init-agent$/);
-            assert.deepEqual(JSON.parse(options.body), {
-                mode: 'NormalDB',
-                appName: 'NotDefinedApp'
-            });
-        });
-
-        it('should unwrap structured JSON errors from the microservice and return 500', async () => {
-            fetchMock.mock.mockImplementationOnce(async () => ({
-                ok: false,
-                status: 400,
-                json: async () => ({
-                    error: 'Invalid mode',
-                    details: 'Mode XYZ is not supported'
-                })
-            }));
-
-            const { req, res } = createMockHttp({ mode: 'XYZ' });
-            await controller.initAgent(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.deepEqual(res.body, {
-                success: false,
-                error: 'Invalid mode',
-                details: 'Mode XYZ is not supported'
-            });
-        });
-
-        it('should extract error.cause on low-level network failures (e.g., ECONNREFUSED)', async () => {
-            const networkError = new TypeError('fetch failed', {
-                cause: new Error('connect ECONNREFUSED 127.0.0.1:4500')
-            });
-            fetchMock.mock.mockImplementationOnce(async () => {
-                throw networkError;
-            });
-
-            const { req, res } = createMockHttp({});
-            await controller.initAgent(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.success, false);
-            assert.equal(res.body.details, 'connect ECONNREFUSED 127.0.0.1:4500');
-        });
-    });
-
-    describe('sendMessage()', () => {
-        it('should forward the prompt and return the agent answer', async () => {
-            fetchMock.mock.mockImplementationOnce(async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({ answer: 'Hello! How can I assist you?' })
-            }));
-
-            const payload = {
-                sessionId: 'sess-1',
-                message: 'Hello',
-                type: 'chat',
-                promptWrapper: 'default',
-                model: 'llama3'
-            };
-            const { req, res } = createMockHttp(payload);
-            await controller.sendMessage(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.equal(res.body.answer, 'Hello! How can I assist you?');
-        });
-    });
-
-    describe('Session Lifecycle: closureNotify() & closureCancel() [Grace Period]', () => {
-        beforeEach(() => {
-            // Enable Fake Timers
-            mock.timers.enable({ apis: ['setTimeout'] });
-        });
-
-        afterEach(() => {
-            mock.timers.reset();
-        });
-
-        it('should respond 204 immediately and terminate session after 10 seconds', async () => {
-            fetchMock.mock.mockImplementation(async () => ({
-                ok: true,
-                status: 204
-            }));
-
-            const { req, res } = createMockHttp({ activeSessionIds: ['sess-A'] });
-            await controller.closureNotify(req, res);
-
-            // 1. Immediate HTTP 204 response without blocking on timer
-            assert.equal(res.statusCode, 204);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // 2. Advance 9.9 seconds: downstream call must NOT have fired yet
-            mock.timers.tick(9900);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // 3. Advance 100ms more (total 10000ms): triggers permanent closure
-            mock.timers.tick(100);
-            // Flush microtask queue for async callback inside setTimeout
-            await new Promise(setImmediate);
-
-            assert.equal(fetchMock.mock.calls.length, 1);
-            const [url, options] = fetchMock.mock.calls[0].arguments;
-            assert.match(url, /\/api\/closure-notify$/);
-            assert.deepEqual(JSON.parse(options.body), { activeSessionIds: ['sess-A'] });
-        });
-
-        it('should abort closure if closureCancel is called within the 10-second window', async () => {
-            const { req: reqNotify, res: resNotify } = createMockHttp({
-                activeSessionIds: ['sess-B', 'sess-C']
-            });
-            await controller.closureNotify(reqNotify, resNotify);
-            assert.equal(resNotify.statusCode, 204);
-
-            // Advance 4 seconds
-            mock.timers.tick(4000);
-
-            // Cancel only 'sess-B'
-            const { req: reqCancel, res: resCancel } = createMockHttp({
-                activeSessionIds: ['sess-B', 'non-existent-id']
-            });
-            await controller.closureCancel(reqCancel, resCancel);
-
-            assert.equal(resCancel.statusCode, 200);
-            assert.deepEqual(resCancel.body, { cancelledIds: ['sess-B'] });
-
-            // Advance 7 more seconds (total 11s): only 'sess-C' should be closed
-            mock.timers.tick(7000);
-            await new Promise(setImmediate);
-
-            assert.equal(fetchMock.mock.calls.length, 1);
-            const [, options] = fetchMock.mock.calls[0].arguments;
-            assert.deepEqual(JSON.parse(options.body), { activeSessionIds: ['sess-C'] });
-        });
-
-        it('should reset the countdown if closureNotify is called twice for the same ID', async () => {
-            const { req, res } = createMockHttp({ activeSessionIds: ['sess-reset'] });
-
-            // First notification at t = 0
-            await controller.closureNotify(req, res);
-
-            // Advance 8 seconds (2s remaining)
-            mock.timers.tick(8000);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // Second notification at t = 8s (resets timer to +10s -> t = 18s)
-            await controller.closureNotify(req, res);
-
-            // Advance 5 seconds (t = 13s): would have fired if not reset
-            mock.timers.tick(5000);
-            await new Promise(setImmediate);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // Advance 5 more seconds (t = 18s): fires now
-            mock.timers.tick(5000);
-            await new Promise(setImmediate);
-            assert.equal(fetchMock.mock.calls.length, 1);
-        });
-    });
-});
-```
-
----
-
-## 8. Express Integration Example
-
-```javascript
-const express = require('express');
-const ApiIAgentController = require('./ApiIAgentController');
-
-const app = express();
-app.use(express.json());
-
-const agentController = new ApiIAgentController();
-
-// Route bindings (use arrow functions or .bind() to preserve class 'this' context)
-app.post('/api/agent/init', (req, res) => agentController.initAgent(req, res));
-app.post('/api/agent/create-model', (req, res) => agentController.createCustomModel(req, res));
-app.post('/api/agent/fix-model', (req, res) => agentController.fixModelSystem(req, res));
-app.post('/api/agent/message', (req, res) => agentController.sendMessage(req, res));
-app.post('/api/agent/session-status', (req, res) => agentController.expiredSessionConsult(req, res));
-app.post('/api/agent/closure-notify', (req, res) => agentController.closureNotify(req, res));
-app.post('/api/agent/closure-cancel', (req, res) => agentController.closureCancel(req, res));
-
-app.listen(3000, () => console.log('API Server listening on port 3000'));
-```
-
-> **Important Note on `this` Binding:** Because public methods invoke `this.#isJsonValid(...)`, passing method references directly to Express (e.g., `app.post('/path', agentController.initAgent)`) will lose the class instance context and throw a `TypeError` when accessing the private field `#isJsonValid`. Always wrap calls in arrow functions or bind them explicitly.
-
----
-
-## 9. Production & Scalability Considerations
-* **In-Memory State (`pendingClosures`):** Storing active timers in a local `Map` restricts this controller to a **single-process deployment**. If scaled horizontally across multiple Node.js instances (e.g., PM2 cluster mode or Kubernetes replicas) without sticky sessions, a `closureCancel` request may hit a different worker than the one holding the `setTimeout` handle. For distributed environments, migrate the delayed job queue to Redis (e.g., BullMQ or Redis Keyspace Notifications).
-* **Node.js Runtime Requirements:** Relies on native global `fetch`, ES2022 private class methods (`#`), and `node:test`, requiring **Node.js v18.0.0 or higher** (v20+ recommended for full `mock.timers` stability).
-
-
-================================================================================
-
-# Documentación Técnica: `ApiIAgentController` (Español)
-
-## 1. Descripción General
-`ApiIAgentController` es un controlador de Node.js diseñado para actuar como capa intermedia (*API Gateway / Proxy Controller*) entre clientes HTTP (como aplicaciones web o frontends mediante AJAX) y un microservicio privado de agente de inteligencia artificial (`PRIVATE_AGENT_URL`).
-
-Sus principales responsabilidades incluyen:
-* Enrutar y validar peticiones de inicialización de sesión, creación/ajuste de modelos de IA y envío de mensajes.
-* Gestionar el ciclo de vida de las sesiones mediante un mecanismo asíncrono de cierre diferido con período de gracia (*Grace Period*) en memoria.
-* Estandarizar el manejo y propagación de errores provenientes del servicio de agente de inteligencia artificial.
-
----
-
-## 2. Configuración y Variables de Entorno
-
-El módulo lee la configuración de red desde las variables de entorno del proceso (`process.env`), proporcionando valores por defecto para desarrollo local:
-
-| Variable de Entorno | Valor por Defecto | Descripción |
+| Variable | Default | Description |
 | :--- | :--- | :--- |
-| `HOST_IAGENT` | `'127.0.0.1'` | Dirección IP o nombre de host donde se ejecuta el servicio del agente IA. |
-| `PORT_IAGENT` | `'4500'` | Puerto TCP en el que escucha el servicio del agente IA. |
-
-### Constantes Internas del Módulo
-* **`PRIVATE_AGENT_URL`**: URL base construida dinámicamente (`http://${HOST_IAGENT}:${PORT_IAGENT}/api`).
-* **`pendingClosures`**: Instancia de `Map<string, NodeJS.Timeout>` almacenada en memoria que mapea cada `sessionId` con el identificador de su temporizador de cierre activo.
-* **`GRACE_PERIOD_MS`**: Tiempo de espera en milisegundos antes de ejecutar el cierre definitivo de una sesión (`10000` ms = 10 segundos).
+| `HOST_IAGENT` | `127.0.0.1` | Private host IP/domain of the internal Intelligence Agent service. |
+| `PORT_IAGENT` | `4500` | Private port where the internal Intelligence Agent service listens. |
 
 ---
 
-## 3. Arquitectura y Diagramas de Secuencia (Mermaid)
+## Gateway API Endpoints Reference
 
-### 3.1. Flujo Síncrono de Inicialización e Inferencia
-Muestra la interacción estándar de petición-respuesta entre el navegador, el controlador y el microservicio de IA.
+All endpoints accept `application/json` and use the HTTP `POST` method. *(Mount prefix depends on your Express app configuration, e.g., `/api/agent` or `/ajax`).*
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Navegador / Cliente
-    participant Ctrl as ApiIAgentController
-    participant Agent as Microservicio IA (PRIVATE_AGENT_URL)
+---
 
-    Client->>Ctrl: POST /init-agent { mode, appName }
-    Ctrl->>Agent: POST /api/init-agent
-    alt Respuesta Exitosa (200 OK)
-        Agent-->>Ctrl: 200 OK { sessionId }
-        Ctrl-->>Client: 200 OK { success: true, sessionId, status: 200 }
-    else Error Remoto o Red (4xx / 5xx / ECONNREFUSED)
-        Agent-->>Ctrl: 500 Error { error, details }
-        Ctrl->>Ctrl: #isJsonValid(realDetail)
-        Ctrl-->>Client: 500 Internal Server Error { success: false, error, details }
-    end
+### 1. Initialize Agent Session
 
-    Client->>Ctrl: POST /send-message { sessionId, message, model }
-    Ctrl->>Agent: POST /api/send-message
-    Agent-->>Ctrl: 200 OK { answer }
-    Ctrl-->>Client: 200 OK { success: true, answer, status: 200 }
+Initializes a new AI agent session by forwarding the request to the private Intelligence Agent service. Provides safe fallback defaults if `mode` or `appName` are omitted.
+
+- **URL:** `/init-agent`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `mode` | `string` | No | `"NormalDB"` | Context window operating mode forwarded to the agent service. |
+| `appName` | `string` | No | `"NotDefinedApp"` | Client application identifier. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/init-agent \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "Normal",
+    "appName": "web-portal"
+  }'
 ```
 
-### 3.2. Flujo Asíncrono: Cierre Definitivo tras *Grace Period* (10s)
-Cuando el usuario cierra la pestaña, el servidor responde inmediatamente con `204 No Content` y programa la eliminación diferida.
+#### Success Response (`200 OK`)
 
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Navegador (beforeunload / sendBeacon)
-    participant Ctrl as ApiIAgentController
-    participant Map as pendingClosures (Map)
-    participant Agent as Microservicio IA (PRIVATE_AGENT_URL)
-
-    Client->>Ctrl: POST /closure-notify { activeSessionIds: ["sess-1"] }
-    Ctrl->>Map: has("sess-1") -> false
-    Ctrl->>Map: set("sess-1", timeoutId [10000ms])
-    Ctrl-->>Client: 204 No Content (Respuesta inmediata)
-
-    Note over Ctrl,Map: Transcurren 10 segundos sin cancelación...
-
-    Map-->>Ctrl: Ejecuta callback de setTimeout("sess-1")
-    Ctrl->>Agent: POST /api/closure-notify { activeSessionIds: ["sess-1"] }
-    Agent-->>Ctrl: 204 No Content
-    Ctrl->>Map: delete("sess-1") (Bloque finally)
-```
-
-### 3.3. Flujo Asíncrono: Cancelación por Recarga de Página (< 10s)
-Si el usuario recarga la página dentro de la ventana de 10 segundos, el cliente aborta el cierre pendiente preservando la sesión intacta.
-
-```mermaid
-sequenceDiagram
-    autonumber
-    actor Client as Navegador (Recarga de página)
-    participant Ctrl as ApiIAgentController
-    participant Map as pendingClosures (Map)
-    participant Agent as Microservicio IA (PRIVATE_AGENT_URL)
-
-    Client->>Ctrl: POST /closure-notify { activeSessionIds: ["sess-1"] }
-    Ctrl->>Map: set("sess-1", timeoutId [10000ms])
-    Ctrl-->>Client: 204 No Content
-
-    Note over Client,Ctrl: El usuario recarga a los 2 segundos (t = 2000ms)
-
-    Client->>Ctrl: POST /closure-cancel { activeSessionIds: ["sess-1"] }
-    Ctrl->>Map: has("sess-1") -> true
-    Ctrl->>Ctrl: clearTimeout(timeoutId)
-    Ctrl->>Map: delete("sess-1")
-    Ctrl-->>Client: 200 OK { cancelledIds: ["sess-1"] }
-
-    Note over Ctrl,Agent: Nunca se envía cierre al microservicio IA
-```
-
----
-
-## 4. Referencia de Métodos Públicos
-
-Todos los métodos públicos siguen la firma estándar de controladores Express/Node.js: `async methodName(req, res)`.
-
-### 4.1. `initAgent(req, res)`
-Inicializa una nueva sesión en el servicio de inteligencia artificial.
-
-* **Endpoint remoto:** `POST ${PRIVATE_AGENT_URL}/init-agent`
-* **Cuerpo de la petición (`req.body`):**
-  * `mode` *(string, opcional)*: Modo de operación del agente. Por defecto: `'NormalDB'`.
-  * `appName` *(string, opcional)*: Nombre identificador de la aplicación cliente. Por defecto: `'NotDefinedApp'`.
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Intelligence Agent sucessfully initialized",
-    "sessionId": "abc-123-xyz",
-    "status": 200
-  }
-  ```
-* **Respuesta de error (`500 Internal Server Error`):**
-  ```json
-  {
-    "success": false,
-    "error": "Error in the Agent API Controller Module Failed to intialize the agent",
-    "details": "..."
-  }
-  ```
-
----
-
-### 4.2. `createCustomModel(req, res)`
-Crea un modelo personalizado en el motor de IA asociado a una sesión existente.
-
-* **Endpoint remoto:** `POST ${PRIVATE_AGENT_URL}/create-custom-model`
-* **Cuerpo de la petición (`req.body`):**
-  * `sessionId` *(string)*: Identificador único de la sesión activa.
-  * `modelName` *(string)*: Nombre asignado al nuevo modelo personalizado.
-  * `from` *(string)*: Modelo base sobre el cual se construye (ej. `llama3`, `mistral`, etc.).
-  * `system` *(string)*: Instrucciones de sistema (*System Prompt*) que definen el comportamiento del modelo.
-  * `parameters` *(object)*: Hiperparámetros del modelo (ej. `temperature`, `top_p`, `num_ctx`).
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Model created successfully",
-    "status": 200
-  }
-  ```
-
----
-
-### 4.3. `fixModelSystem(req, res)`
-Actualiza o corrige las instrucciones de sistema y parámetros de un modelo en una sesión activa.
-
-* **Endpoint remoto:** `POST ${PRIVATE_AGENT_URL}/fix-model-system`
-* **Cuerpo de la petición (`req.body`):**
-  * `sessionId` *(string)*: Identificador único de la sesión activa.
-  * `system` *(string)*: Nuevo *System Prompt* a aplicar.
-  * `parameters` *(object)*: Nuevos parámetros de configuración del modelo.
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Model fixed successfully",
-    "status": 200
-  }
-  ```
-
----
-
-### 4.4. `sendMessage(req, res)`
-Envía un mensaje o consulta al agente IA y devuelve la respuesta generada.
-
-* **Endpoint remoto:** `POST ${PRIVATE_AGENT_URL}/send-message`
-* **Cuerpo de la petición (`req.body`):**
-  * `sessionId` *(string)*: Identificador de la sesión.
-  * `message` *(string)*: Contenido del mensaje del usuario.
-  * `type` *(string)*: Tipo de consulta o flujo de procesamiento.
-  * `promptWrapper` *(string | object)*: Plantilla o envoltorio de formato para el prompt.
-  * `model` *(string)*: Nombre del modelo específico a utilizar para inferencia.
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "message": "Message sent successfully",
-    "answer": "Respuesta generada por el agente...",
-    "status": 200
-  }
-  ```
-
----
-
-### 4.5. `expiredSessionConsult(req, res)`
-Consulta el estado de expiración de una sesión específica en el servicio del agente.
-
-* **Endpoint remoto:** `POST ${PRIVATE_AGENT_URL}/expired-session-consult`
-* **Cuerpo de la petición (`req.body`):**
-  * `sessionId` *(string)*: Identificador de la sesión a verificar.
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "success": true,
-    "msg": "Estado de la sesión",
-    "status": "active | expired"
-  }
-  ```
-
----
-
-### 4.6. `closureNotify(req, res)`
-Programa el cierre diferido de una lista de sesiones tras cumplirse el período de gracia (`10000` ms). Si ya existía un temporizador para un `sessionId`, lo reinicia.
-
-* **Endpoint remoto (tras el *timeout*):** `POST ${PRIVATE_AGENT_URL}/closure-notify`
-* **Cuerpo de la petición (`req.body`):**
-  * `activeSessionIds` *(Array<string>)*: Lista de IDs de sesión candidatos a cierre.
-* **Respuesta inmediata al cliente:** HTTP `204 No Content` (sin cuerpo).
-* **Comportamiento asíncrono:**
-  * Ejecuta `fetch` individual por cada `sessionId` enviando `{ activeSessionIds: [sessionId] }`.
-  * Maneja respuestas `204` vacías del servidor remoto sin lanzar errores de parseo JSON (`response.status !== 204 ? await response.json().catch(() => ({})) : {}`).
-  * Limpia la referencia en `pendingClosures.delete(sessionId)` en el bloque `finally`.
-
----
-
-### 4.7. `closureCancel(req, res)`
-Cancela los temporizadores de cierre pendientes para las sesiones indicadas, evitando su eliminación definitiva.
-
-* **Endpoint remoto:** Ninguno (operación 100% local en memoria).
-* **Cuerpo de la petición (`req.body`):**
-  * `activeSessionIds` *(Array<string>)*: Lista de IDs de sesión cuya eliminación debe abortarse.
-* **Respuesta exitosa (`200 OK`):**
-  ```json
-  {
-    "cancelledIds": ["session-1", "session-2"]
-  }
-  ```
-
----
-
-## 5. Métodos Privados
-
-### 5.1. `#isJsonValid(str)`
-Método privado (ES2022 Private Class Field) que verifica de forma segura si una cadena de texto representa un objeto JSON válido.
-
-* **Parámetros:** `str` *(any)* — Valor a evaluar.
-* **Retorno:** `boolean` — Devuelve `true` únicamente si `str` es un `string`, puede parsearse con `JSON.parse()` sin excepciones, y el resultado es un objeto no nulo (`typeof result === 'object' && result !== null`).
-
----
-
-## 6. Estrategia de Manejo de Errores
-
-Los métodos que realizan llamadas de red (`initAgent`, `createCustomModel`, `fixModelSystem`, `sendMessage`, `expiredSessionConsult`, `closureNotify`) implementan un patrón uniforme de extracción de errores:
-
-1. **Detección de error HTTP remoto:** Si `!response.ok`, se serializa el cuerpo de respuesta (`JSON.stringify(data)`) y se lanza como `new Error(...)`.
-2. **Extracción de causa raíz:** En el bloque `catch (error)`, se inspecciona `error.cause ? error.cause.message : error.message` para capturar tanto errores de red de bajo nivel (ej. `ECONNREFUSED` en Node `fetch` / Undici) como errores lógicos serializados.
-3. **Parseo inteligente:** Mediante `this.#isJsonValid(realDetail)`, si el error proviene de una respuesta JSON estructurada del microservicio IA, se extraen las propiedades `parsedJson.error` y `parsedJson.details` para preservar el diagnóstico original al responder con estado HTTP `500`.
-
----
-
-## 7. Pruebas Unitarias (Node.js Native Test Runner)
-
-A continuación se proporciona una suite completa de pruebas unitarias utilizando el módulo nativo `node:test` y `node:assert` (sin dependencias externas, compatible con Node.js 18+), empleando `mock.timers` para validar el *Grace Period* de 10 segundos de forma instantánea.
-
-Guarda este código como `ApiIAgentController.test.js` y ejecútalo con `node --test ApiIAgentController.test.js`:
-
-```javascript
-const { describe, it, beforeEach, afterEach, mock } = require('node:test');
-const assert = require('node:assert/strict');
-const ApiIAgentController = require('./ApiIAgentController');
-
-// Helper para simular objetos req y res de Express
-function createMockHttp(body = {}) {
-    const req = { body };
-    const res = {
-        statusCode: null,
-        body: null,
-        status(code) {
-            this.statusCode = code;
-            return this;
-        },
-        json(payload) {
-            this.body = payload;
-            return this;
-        },
-        sendStatus(code) {
-            this.statusCode = code;
-            return this;
-        }
-    };
-    return { req, res };
+```json
+{
+  "success": true,
+  "message": "Intelligence Agent sucessfully initialized",
+  "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+  "status": 200
 }
-
-describe('ApiIAgentController - Suite de Pruebas Unitarias', () => {
-    let controller;
-    let fetchMock;
-
-    beforeEach(() => {
-        controller = new ApiIAgentController();
-        // Mock global de fetch
-        fetchMock = mock.method(global, 'fetch');
-    });
-
-    afterEach(() => {
-        mock.restoreAll();
-    });
-
-    describe('initAgent()', () => {
-        it('debe inicializar el agente con valores por defecto y devolver 200', async () => {
-            fetchMock.mock.mockImplementationOnce(async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({ sessionId: 'sess-999' })
-            }));
-
-            const { req, res } = createMockHttp({});
-            await controller.initAgent(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.deepEqual(res.body, {
-                success: true,
-                message: 'Intelligence Agent sucessfully initialized',
-                sessionId: 'sess-999',
-                status: 200
-            });
-
-            // Verificar payload por defecto enviado al microservicio
-            const [url, options] = fetchMock.mock.calls[0].arguments;
-            assert.match(url, /\/api\/init-agent$/);
-            assert.deepEqual(JSON.parse(options.body), {
-                mode: 'NormalDB',
-                appName: 'NotDefinedApp'
-            });
-        });
-
-        it('debe parsear errores JSON estructurados del microservicio y devolver 500', async () => {
-            fetchMock.mock.mockImplementationOnce(async () => ({
-                ok: false,
-                status: 400,
-                json: async () => ({
-                    error: 'Invalid mode',
-                    details: 'Mode XYZ is not supported'
-                })
-            }));
-
-            const { req, res } = createMockHttp({ mode: 'XYZ' });
-            await controller.initAgent(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.deepEqual(res.body, {
-                success: false,
-                error: 'Invalid mode',
-                details: 'Mode XYZ is not supported'
-            });
-        });
-
-        it('debe capturar error.cause en fallos de red (ej. ECONNREFUSED)', async () => {
-            const networkError = new TypeError('fetch failed', {
-                cause: new Error('connect ECONNREFUSED 127.0.0.1:4500')
-            });
-            fetchMock.mock.mockImplementationOnce(async () => {
-                throw networkError;
-            });
-
-            const { req, res } = createMockHttp({});
-            await controller.initAgent(req, res);
-
-            assert.equal(res.statusCode, 500);
-            assert.equal(res.body.success, false);
-            assert.equal(res.body.details, 'connect ECONNREFUSED 127.0.0.1:4500');
-        });
-    });
-
-    describe('sendMessage()', () => {
-        it('debe reenviar el mensaje y retornar la respuesta del agente', async () => {
-            fetchMock.mock.mockImplementationOnce(async () => ({
-                ok: true,
-                status: 200,
-                json: async () => ({ answer: 'Hola, ¿en qué puedo ayudarte?' })
-            }));
-
-            const payload = {
-                sessionId: 'sess-1',
-                message: 'Hola',
-                type: 'chat',
-                promptWrapper: 'default',
-                model: 'llama3'
-            };
-            const { req, res } = createMockHttp(payload);
-            await controller.sendMessage(req, res);
-
-            assert.equal(res.statusCode, 200);
-            assert.equal(res.body.answer, 'Hola, ¿en qué puedo ayudarte?');
-        });
-    });
-
-    describe('Ciclo de Vida de Sesión: closureNotify() y closureCancel() [Grace Period]', () => {
-        beforeEach(() => {
-            // Activar temporizadores simulados (Fake Timers)
-            mock.timers.enable({ apis: ['setTimeout'] });
-        });
-
-        afterEach(() => {
-            mock.timers.reset();
-        });
-
-        it('debe responder 204 de inmediato y cerrar la sesión tras 10 segundos', async () => {
-            fetchMock.mock.mockImplementation(async () => ({
-                ok: true,
-                status: 204
-            }));
-
-            const { req, res } = createMockHttp({ activeSessionIds: ['sess-A'] });
-            await controller.closureNotify(req, res);
-
-            // 1. Respuesta inmediata sin esperar al timer
-            assert.equal(res.statusCode, 204);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // 2. Avanzar 9.9 segundos: aún NO debe haberse llamado al microservicio
-            mock.timers.tick(9900);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // 3. Avanzar 100 ms más (total 10000 ms): se dispara el cierre definitivo
-            mock.timers.tick(100);
-            // Esperar resolución de la microtarea async dentro de setTimeout
-            await new Promise(setImmediate);
-
-            assert.equal(fetchMock.mock.calls.length, 1);
-            const [url, options] = fetchMock.mock.calls[0].arguments;
-            assert.match(url, /\/api\/closure-notify$/);
-            assert.deepEqual(JSON.parse(options.body), { activeSessionIds: ['sess-A'] });
-        });
-
-        it('debe cancelar el cierre si se invoca closureCancel antes de los 10 segundos', async () => {
-            const { req: reqNotify, res: resNotify } = createMockHttp({
-                activeSessionIds: ['sess-B', 'sess-C']
-            });
-            await controller.closureNotify(reqNotify, resNotify);
-            assert.equal(resNotify.statusCode, 204);
-
-            // Avanzar 4 segundos
-            mock.timers.tick(4000);
-
-            // Cancelar solo 'sess-B'
-            const { req: reqCancel, res: resCancel } = createMockHttp({
-                activeSessionIds: ['sess-B', 'sess-inexistente']
-            });
-            await controller.closureCancel(reqCancel, resCancel);
-
-            assert.equal(resCancel.statusCode, 200);
-            assert.deepEqual(resCancel.body, { cancelledIds: ['sess-B'] });
-
-            // Avanzar otros 7 segundos (total 11s): solo 'sess-C' debe cerrarse
-            mock.timers.tick(7000);
-            await new Promise(setImmediate);
-
-            assert.equal(fetchMock.mock.calls.length, 1);
-            const [, options] = fetchMock.mock.calls[0].arguments;
-            assert.deepEqual(JSON.parse(options.body), { activeSessionIds: ['sess-C'] });
-        });
-
-        it('debe reiniciar el temporizador si closureNotify se llama dos veces para el mismo ID', async () => {
-            const { req, res } = createMockHttp({ activeSessionIds: ['sess-reset'] });
-
-            // Primera notificación en t = 0
-            await controller.closureNotify(req, res);
-
-            // Avanzar 8 segundos (faltan 2s)
-            mock.timers.tick(8000);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // Segunda notificación en t = 8s (reinicia contador a otros 10s -> t = 18s)
-            await controller.closureNotify(req, res);
-
-            // Avanzar 5 segundos (t = 13s): si no se hubiera reiniciado, ya habría disparado
-            mock.timers.tick(5000);
-            await new Promise(setImmediate);
-            assert.equal(fetchMock.mock.calls.length, 0);
-
-            // Avanzar 5 segundos más (t = 18s): ahora sí dispara
-            mock.timers.tick(5000);
-            await new Promise(setImmediate);
-            assert.equal(fetchMock.mock.calls.length, 1);
-        });
-    });
-});
 ```
 
 ---
 
-## 8. Ejemplo de Integración con Express
+### 2. Send Message
 
-```javascript
-const express = require('express');
-const ApiIAgentController = require('./ApiIAgentController');
+Forwards a user message or generation prompt to an active session and returns the AI's `answer` (omitting the full server-side `history` array to keep network payloads compact).
 
-const app = express();
-app.use(express.json());
+- **URL:** `/send-message`
+- **Method:** `POST`
 
-const agentController = new ApiIAgentController();
+#### Request Body Parameters
 
-// Definición de rutas (uso de .bind o arrow functions para preservar el contexto 'this' de la clase)
-app.post('/api/agent/init', (req, res) => agentController.initAgent(req, res));
-app.post('/api/agent/create-model', (req, res) => agentController.createCustomModel(req, res));
-app.post('/api/agent/fix-model', (req, res) => agentController.fixModelSystem(req, res));
-app.post('/api/agent/message', (req, res) => agentController.sendMessage(req, res));
-app.post('/api/agent/session-status', (req, res) => agentController.expiredSessionConsult(req, res));
-app.post('/api/agent/closure-notify', (req, res) => agentController.closureNotify(req, res));
-app.post('/api/agent/closure-cancel', (req, res) => agentController.closureCancel(req, res));
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier obtained from `/init-agent`. |
+| `message` | `string` | **Yes** | — | Non-empty user prompt or chat message. |
+| `type` | `string` | **Yes** | — | Execution type: `"chat"` or `"generate"`. |
+| `promptWrapper` | `string` | **Conditional** | — | **Required when `type` is `"generate"`.** Template containing `{{message}}`. |
+| `model` | `string` | No | — | Optional per-request model override. |
 
-app.listen(3000, () => console.log('Servidor API escuchando en puerto 3000'));
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "type": "chat",
+    "message": "Explain how async/await works in Node.js."
+  }'
 ```
 
-> **Nota importante sobre el contexto `this`:** Dado que los métodos públicos invocan `this.#isJsonValid(...)`, al registrar los métodos como callbacks en Express se debe usar una función flecha `(req, res) => controller.metodo(req, res)` o enlazar el contexto con `.bind(controller)`. Pasar `controller.initAgent` directamente provocará un `TypeError` al intentar acceder al campo privado `#isJsonValid`.
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Message sent successfully",
+  "answer": "In Node.js, async/await is syntactic sugar built on top of Promises...",
+  "status": 200
+}
+```
 
 ---
 
-## 9. Consideraciones de Producción y Escalabilidad
-* **Estado en memoria (`pendingClosures`):** Al almacenar los temporizadores en un `Map` local en memoria, este controlador está diseñado para ejecutarse en una **única instancia de proceso**. Si se despliega en un clúster (PM2) o múltiples contenedores detrás de un balanceador de carga sin *Sticky Sessions*, una petición `closureCancel` podría llegar a una instancia distinta a la que recibió `closureNotify`. Para entornos distribuidos, se recomienda migrar esta cola de retardo a Redis (usando *Keyspace Notifications* o BullMQ).
-* **Requisitos de Node.js:** Utiliza la API nativa `fetch`, campos privados de clase (`#`) y `node:test`, por lo que requiere **Node.js v18.0.0 o superior** (v20+ recomendado para estabilidad completa de `mock.timers`).
+### 3. Create Custom Model
+
+Proxies a request to create a custom Modelfile derivative in Ollama and bind it to the active session.
+
+- **URL:** `/create-custom-model`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier. |
+| `modelName` | `string` | **Yes** | — | Name of the custom model to create in Ollama. |
+| `from` | `string` | No | — | Base model name (falls back to `DEFAULT_MODEL` on the agent server). |
+| `system` | `string` | No | — | Custom system prompt baked into the model. |
+| `parameters` | `object \| string` | No | — | Runtime model parameters (e.g., `temperature`, `top_p`). |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/create-custom-model \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "modelName": "sql-helper-v1",
+    "from": "llama3.2:latest",
+    "system": "Only output valid PostgreSQL queries without explanations.",
+    "parameters": {
+      "temperature": 0.0
+    }
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model created successfully",
+  "status": 200
+}
+```
+
+---
+
+### 4. Fix / Update Model System
+
+Updates the in-memory `system` prompt and inference `parameters` for an active session on the private agent server.
+
+- **URL:** `/fix-model-system`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier. |
+| `system` | `string` | No | — | New system prompt applied at index `0` of conversation history. |
+| `parameters` | `object` | No | — | Inference parameters merged into subsequent requests. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/fix-model-system \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "system": "Act as a concise technical reviewer.",
+    "parameters": {
+      "temperature": 0.2
+    }
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model fixed successfully",
+  "status": 200
+}
+```
+
+---
+
+### 5. Consult Expired Session
+
+Checks whether a session is still active or has expired on the private Intelligence Agent server.
+
+- **URL:** `/expired-session-consult`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Session identifier to verify. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/expired-session-consult \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
+
+#### Success Responses (`200 OK`)
+
+**Expired session:**
+
+```json
+{
+  "success": true,
+  "msg": "A lack of activity has been detected or the administrator has decided to close the session; you must start over.",
+  "status": "expired"
+}
+```
+
+**Active session:**
+
+```json
+{
+  "success": true,
+  "msg": "",
+  "status": "active"
+}
+```
+
+---
+
+### 6. Notify Session Closure with Grace Period
+
+Schedules one or more active sessions for permanent closure after a **10-second grace period** (`10000` ms) and responds immediately with `204 No Content`. If not cancelled via `/closure-cancel` before the timer expires, the gateway calls `POST /api/closure-notify` on the private agent service.
+
+- **URL:** `/closure-notify`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `activeSessionIds` | `string[]` | **Yes** | — | Array of `sessionId` strings scheduled for deferred closure. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/closure-notify \
+  -H "Content-Type: application/json" \
+  -d '{
+    "activeSessionIds": [
+      "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+    ]
+  }'
+```
+
+#### Success Response (`204 No Content`)
+
+Returns HTTP status `204` immediately with an empty response body.
+
+---
+
+### 7. Cancel Pending Session Closure
+
+Cancels active grace-period deletion timers for the specified `sessionId` list, preventing them from being closed on the private agent server.
+
+- **URL:** `/closure-cancel`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `activeSessionIds` | `string[]` | **Yes** | — | Array of `sessionId` strings whose pending closure timers should be aborted. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/closure-cancel \
+  -H "Content-Type: application/json" \
+  -d '{
+    "activeSessionIds": [
+      "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+    ]
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+Returns the subset of session IDs that were still within the 10-second grace period and successfully rescued:
+
+```json
+{
+  "cancelledIds": [
+    "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  ]
+}
+```
+
+---
+
+### 8. Export Conversation History
+
+Requests the formatted plain-text conversation log from the private agent service, validates that the upstream response is valid JSON, and forwards the downloadable filename and content to the client.
+
+- **URL:** `/export-history`
+- **Method:** `POST`
+
+#### Request Body Parameters
+
+| Parameter | Type | Required | Default | Description |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Yes** | — | Active session identifier whose history will be exported. |
+
+#### Example Request
+
+```bash
+curl -X POST http://localhost:3000/export-history \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
+
+#### Success Response (`200 OK`)
+
+```json
+{
+  "success": true,
+  "fileName": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000.txt",
+  "content": "Session ID: m9x8k2p1-550e8400-e29b-41d4-a716-446655440000\nExported on: 2026-12-29T19:05:00.000Z\n==================================================\n\n[1] USER:\nExplain how async/await works in Node.js.\n\n[2] ASSISTANT:\nIn Node.js, async/await is syntactic sugar built on top of Promises...\n"
+}
+```
+
+---
+
+## Error Handling & Upstream Propagation
+
+When an error occurs—either in the gateway itself (e.g., network unreachable, non-JSON upstream response) or inside the private Intelligence Agent service—the gateway catches it, extracts the structured JSON `error` and `details` fields if available, and responds with HTTP **`500 Internal Server Error`**:
+
+```json
+{
+  "success": false,
+  "error": "Error in Intelligence Agent Module Failed to send the message",
+  "details": "Session has expired"
+}
+```
+
+| Scenario | `error` Field | `details` Field |
+| :--- | :--- | :--- |
+| **Upstream Agent Error (JSON)** | Forwarded directly from private agent (`parsedJson.error`) | Forwarded directly from private agent (`parsedJson.details`) |
+| **Upstream Non-JSON Error** *(in `/export-history`)* | `"Error in the Agent API Controller Module Failed to export history"` | `"Agent server returned non-JSON (<status>): <snippet>"` |
+| **Network / Connection Failure** | Controller-specific fallback message | Underlying Node.js `fetch` / socket error message |
+
+
+
+===========================================================================================
+
+
+
+
+# Documentación de la API Gateway (Servidor de Aplicación) — Agente IA
+
+Capa intermedia de tipo **Backend-for-Frontend (BFF) / API Gateway** desarrollada en Node.js y Express. Actúa como proxy seguro entre la aplicación cliente (navegador/frontend) y el **Microservicio Privado de Inteligencia Artificial**, ocultando la infraestructura interna (`HOST_IAGENT`, `PORT_IAGENT`), limpiando los payloads de respuesta y gestionando un **periodo de gracia de 10 segundos** (`GRACE_PERIOD_MS`) para el cierre de sesiones (permitiendo sobrevivir a recargas de página mediante `closure-cancel`).
+
+---
+
+## Tabla de Contenidos
+
+- [Arquitectura y Características Clave](#arquitectura-y-características-clave)
+  - [Arquitectura Proxy y Diagramas de Secuencia](#arquitectura-proxy-y-diagramas-de-secuencia)
+  - [Mecanismo de Periodo de Gracia y Cancelación de Cierre](#mecanismo-de-periodo-de-gracia-y-cancelación-de-cierre)
+- [Variables de Entorno](#variables-de-entorno)
+- [Referencia de Endpoints de la API Gateway](#referencia-de-endpoints-de-la-api-gateway)
+  - [1. Inicializar Sesión del Agente (`POST /init-agent`)](#1-inicializar-sesión-del-agente)
+  - [2. Enviar Mensaje (`POST /send-message`)](#2-enviar-mensaje)
+  - [3. Crear Modelo Personalizado (`POST /create-custom-model`)](#3-crear-modelo-personalizado)
+  - [4. Configurar / Actualizar System Prompt (`POST /fix-model-system`)](#4-configurar--actualizar-system-prompt)
+  - [5. Consultar Estado de Sesión Expirada (`POST /expired-session-consult`)](#5-consultar-estado-de-sesión-expirada)
+  - [6. Notificar Cierre de Sesión con Periodo de Gracia (`POST /closure-notify`)](#6-notificar-cierre-de-sesión-con-periodo-de-gracia)
+  - [7. Cancelar Cierre Pendiente (`POST /closure-cancel`)](#7-cancelar-cierre-pendiente)
+  - [8. Exportar Historial de Conversación (`POST /export-history`)](#8-exportar-historial-de-conversación)
+- [Manejo de Errores y Propagación](#manejo-de-errores-y-propagación)
+
+---
+
+## Arquitectura y Características Clave
+
+### Arquitectura Proxy y Diagramas de Secuencia
+
+1. **Aislamiento de Red:** La aplicación cliente se comunica exclusivamente con el servidor de aplicación (`ApiIAgentController`), el cual reenvía internamente las peticiones a `http://${HOST_IAGENT}:${PORT_IAGENT}/api`.
+2. **Optimización de Respuestas:** Al reenviar respuestas como `/send-message`, el gateway omite el array completo `history` del servidor y devuelve únicamente los datos esenciales para la interfaz (`answer`, `sessionId`, `status`, etc.).
+3. **Cierre Diferido con Periodo de Gracia:** Diseñado para aplicaciones web que disparan eventos `unload` / `pagehide` o `navigator.sendBeacon()`. Al recargar una pestaña, `/closure-notify` programa el cierre en `10.000 ms`, permitiendo que la página recién cargada rescate la sesión llamando a `/closure-cancel`.
+
+#### 1. Flujo Estándar de Reenvío de Peticiones (Proxy)
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Navegador as App Cliente / Navegador
+    participant Gateway as Servidor App (ApiIAgentController)
+    participant Agente as Agente IA Privado (:4500/api)
+
+    Navegador->>Gateway: POST /init-agent { mode?, appName? }
+    Note over Gateway: Valores por defecto: mode="NormalDB", appName="NotDefinedApp"
+    Gateway->>Agente: POST /api/init-agent
+    Agente-->>Gateway: 200 OK { success, sessionId, message }
+    Gateway-->>Navegador: 200 OK { success, message, sessionId, status: 200 }
+
+    Navegador->>Gateway: POST /send-message { sessionId, message, type, ... }
+    Gateway->>Agente: POST /api/send-message
+    Agente-->>Gateway: 200 OK { success, answer, history }
+    Note over Gateway: Omite el array history para reducir el tamaño de respuesta
+    Gateway-->>Navegador: 200 OK { success, message, answer, status: 200 }
+```
+
+#### 2. Flujo de Periodo de Gracia y Recuperación tras Recarga de Página
+
+```mermaid
+sequenceDiagram
+    autonumber
+    actor Navegador as App Cliente / Navegador
+    participant Gateway as Servidor App (ApiIAgentController)
+    participant Map as pendingClosures (Map)
+    participant Agente as Agente IA Privado (:4500/api)
+
+    Navegador->>Gateway: POST /closure-notify { activeSessionIds: ["sess-1"] }
+    Gateway->>Map: Programa setTimeout(10.000 ms) para "sess-1"
+    Gateway-->>Navegador: 204 No Content (Respuesta inmediata)
+
+    alt El usuario recarga la página antes de 10 segundos
+        Navegador->>Gateway: POST /closure-cancel { activeSessionIds: ["sess-1"] }
+        Gateway->>Map: clearTimeout("sess-1") y elimina entrada del Map
+        Gateway-->>Navegador: 200 OK { cancelledIds: ["sess-1"] }
+        Note over Agente: ¡La sesión sigue activa sin interrupciones!
+    else Transcurren 10 segundos sin cancelación
+        Map->>Gateway: Se dispara el temporizador de gracia
+        Gateway->>Agente: POST /api/closure-notify { activeSessionIds: ["sess-1"] }
+        Agente-->>Gateway: 204 No Content
+        Gateway->>Map: Elimina "sess-1" de pendingClosures
+    end
+```
+
+### Mecanismo de Periodo de Gracia y Cancelación de Cierre
+- **Duración del Periodo de Gracia:** Fijado en `10000` ms (`10` segundos) mediante `GRACE_PERIOD_MS`.
+- **Reinicio de Temporizadores:** Si se invoca `/closure-notify` varias veces para un mismo `sessionId`, el temporizador existente se reinicia evitando duplicados.
+- **Respuesta Inmediata:** `/closure-notify` responde `204 No Content` de inmediato sin esperar a los 10 segundos ni a la llamada interna al agente, evitando bloquear el cierre de pestaña del navegador.
+
+---
+
+## Variables de Entorno
+
+| Variable | Por Defecto | Descripción |
+| :--- | :--- | :--- |
+| `HOST_IAGENT` | `127.0.0.1` | Dirección IP o host privado donde se ejecuta el servicio de Agente IA. |
+| `PORT_IAGENT` | `4500` | Puerto privado de escucha del servicio de Agente IA. |
+
+---
+
+## Referencia de Endpoints de la API Gateway
+
+Todos los endpoints aceptan `application/json` y utilizan el método HTTP `POST`. *(La ruta base dependerá de cómo montes el router en Express, por ejemplo `/api/agent` o `/ajax`).*
+
+---
+
+### 1. Inicializar Sesión del Agente
+
+Inicializa una nueva sesión reenviando la petición al servicio privado del Agente IA. Si el cliente omite `mode` o `appName`, asigna valores por defecto automáticamente.
+
+- **URL:** `/init-agent`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `mode` | `string` | No | `"NormalDB"` | Modo de ventana de contexto enviado al servicio de IA. |
+| `appName` | `string` | No | `"NotDefinedApp"` | Nombre identificador de la aplicación cliente. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/init-agent \
+  -H "Content-Type: application/json" \
+  -d '{
+    "mode": "Normal",
+    "appName": "portal-web"
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Intelligence Agent sucessfully initialized",
+  "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+  "status": 200
+}
+```
+
+---
+
+### 2. Enviar Mensaje
+
+Reenvía un mensaje o *prompt* de generación a una sesión activa y devuelve únicamente la respuesta (`answer`) del modelo, omitiendo el historial completo para reducir el tráfico de red.
+
+- **URL:** `/send-message`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de sesión activa obtenido en `/init-agent`. |
+| `message` | `string` | **Sí** | — | Texto o consulta del usuario (no puede estar vacío). |
+| `type` | `string` | **Sí** | — | Tipo de ejecución: `"chat"` o `"generate"`. |
+| `promptWrapper` | `string` | **Condicional** | — | **Obligatorio si `type` es `"generate"`.** Plantilla con el marcador `{{message}}`. |
+| `model` | `string` | No | — | Permite sobreescribir el modelo en esta petición concreta. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/send-message \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "type": "chat",
+    "message": "Explica brevemente cómo funciona async/await en Node.js."
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Message sent successfully",
+  "answer": "En Node.js, async/await es azúcar sintáctico construido sobre Promesas...",
+  "status": 200
+}
+```
+
+---
+
+### 3. Crear Modelo Personalizado
+
+Reenvía la petición para compilar un modelo personalizado en Ollama y asociarlo a la sesión activa.
+
+- **URL:** `/create-custom-model`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión activa. |
+| `modelName` | `string` | **Sí** | — | Nombre del nuevo modelo personalizado en Ollama. |
+| `from` | `string` | No | — | Modelo base (usa `DEFAULT_MODEL` en el servidor privado si se omite). |
+| `system` | `string` | No | — | *System prompt* integrado dentro del modelo. |
+| `parameters` | `object \| string` | No | — | Parámetros de ejecución del modelo (ej. `temperature`, `top_p`). |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/create-custom-model \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "modelName": "asistente-sql-v1",
+    "from": "llama3.2:latest",
+    "system": "Devuelve únicamente consultas PostgreSQL válidas sin explicaciones.",
+    "parameters": {
+      "temperature": 0.0
+    }
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model created successfully",
+  "status": 200
+}
+```
+
+---
+
+### 4. Configurar / Actualizar System Prompt
+
+Actualiza en memoria el *system prompt* y los parámetros de inferencia de una sesión activa en el servicio privado de IA.
+
+- **URL:** `/fix-model-system`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión activa. |
+| `system` | `string` | No | — | Nuevo *system prompt* inyectado en el índice `0` del historial. |
+| `parameters` | `object` | No | — | Parámetros de inferencia aplicados en futuras peticiones. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/fix-model-system \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000",
+    "system": "Actúa como un revisor técnico conciso.",
+    "parameters": {
+      "temperature": 0.2
+    }
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "message": "Model fixed successfully",
+  "status": 200
+}
+```
+
+---
+
+### 5. Consultar Estado de Sesión Expirada
+
+Consulta al servicio privado del Agente IA si una sesión continúa activa o ha expirado.
+
+- **URL:** `/expired-session-consult`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión a verificar. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/expired-session-consult \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
+
+#### Respuestas Exitosas (`200 OK`)
+
+**Sesión expirada:**
+
+```json
+{
+  "success": true,
+  "msg": "A lack of activity has been detected or the administrator has decided to close the session; you must start over.",
+  "status": "expired"
+}
+```
+
+**Sesión activa:**
+
+```json
+{
+  "success": true,
+  "msg": "",
+  "status": "active"
+}
+```
+
+---
+
+### 6. Notificar Cierre de Sesión con Periodo de Gracia
+
+Programa el cierre definitivo de una o varias sesiones tras un **periodo de gracia de 10 segundos** (`10000` ms) y responde inmediatamente con `204 No Content`. Si no se cancela mediante `/closure-cancel` antes de que venza el temporizador, el gateway enviará `POST /api/closure-notify` al servicio privado de IA.
+
+- **URL:** `/closure-notify`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `activeSessionIds` | `string[]` | **Sí** | — | Lista de `sessionId` a programar para cierre diferido. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/closure-notify \
+  -H "Content-Type: application/json" \
+  -d '{
+    "activeSessionIds": [
+      "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+    ]
+  }'
+```
+
+#### Respuesta Exitosa (`204 No Content`)
+
+Devuelve código HTTP `204` de forma inmediata sin cuerpo de respuesta.
+
+---
+
+### 7. Cancelar Cierre Pendiente
+
+Cancela los temporizadores de cierre pendientes asociados a los `sessionId` indicados, evitando su eliminación en el servicio privado de IA.
+
+- **URL:** `/closure-cancel`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `activeSessionIds` | `string[]` | **Sí** | — | Lista de `sessionId` cuyos cierres programados deben abortarse. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/closure-cancel \
+  -H "Content-Type: application/json" \
+  -d '{
+    "activeSessionIds": [
+      "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+    ]
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+Devuelve el listado de identificadores que seguían dentro del periodo de gracia de 10 segundos y fueron rescatados:
+
+```json
+{
+  "cancelledIds": [
+    "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  ]
+}
+```
+
+---
+
+### 8. Exportar Historial de Conversación
+
+Solicita al servicio privado de IA el historial formateado en texto plano, verifica que la respuesta sea JSON válido y devuelve el nombre de archivo y contenido listos para descarga en el cliente.
+
+- **URL:** `/export-history`
+- **Método:** `POST`
+
+#### Parámetros del Body (`JSON`)
+
+| Parámetro | Tipo | Requerido | Por Defecto | Descripción |
+| :--- | :--- | :--- | :--- | :--- |
+| `sessionId` | `string` | **Sí** | — | Identificador de la sesión activa cuyo historial se desea exportar. |
+
+#### Ejemplo de Petición
+
+```bash
+curl -X POST http://localhost:3000/export-history \
+  -H "Content-Type: application/json" \
+  -d '{
+    "sessionId": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000"
+  }'
+```
+
+#### Respuesta Exitosa (`200 OK`)
+
+```json
+{
+  "success": true,
+  "fileName": "m9x8k2p1-550e8400-e29b-41d4-a716-446655440000.txt",
+  "content": "Session ID: m9x8k2p1-550e8400-e29b-41d4-a716-446655440000\nExported on: 2026-12-29T19:05:00.000Z\n==================================================\n\n[1] USER:\nExplica brevemente cómo funciona async/await en Node.js.\n\n[2] ASSISTANT:\nEn Node.js, async/await es azúcar sintáctico construido sobre Promesas...\n"
+}
+```
+
+---
+
+## Manejo de Errores y Propagación
+
+Cuando ocurre un fallo—ya sea propio del gateway (error de red, respuesta no JSON del servicio interno) o devuelto por el microservicio privado de IA—el controlador captura el error, extrae las propiedades JSON `error` y `details` si están disponibles, y responde con código HTTP **`500 Internal Server Error`**:
+
+```json
+{
+  "success": false,
+  "error": "Error in Intelligence Agent Module Failed to send the message",
+  "details": "Session has expired"
+}
+```
+
+| Escenario | Campo `error` | Campo `details` |
+| :--- | :--- | :--- |
+| **Error del Agente Privado (JSON)** | Propagado directamente desde el agente privado (`parsedJson.error`) | Propagado directamente desde el agente privado (`parsedJson.details`) |
+| **Respuesta No-JSON del Agente** *(en `/export-history`)* | `"Error in the Agent API Controller Module Failed to export history"` | `"Agent server returned non-JSON (<status>): <fragmento>"` |
+| **Fallo de Red / Conexión** | Mensaje de error propio del método del controlador | Mensaje nativo del error de socket / `fetch` en Node.js |
