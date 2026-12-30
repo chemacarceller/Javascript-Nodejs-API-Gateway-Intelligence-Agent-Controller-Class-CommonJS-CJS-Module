@@ -1,4 +1,4 @@
-# Javascript-Nodejs-API-Gateway-Intelligence-Agent-Controller-Class
+# Javascript-Server-API-Gateway-Intelligence-Agent-Controller-Class
 
 # Application Server — AI Agent Gateway API Documentation
 
